@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 虚拟环境（仅根目录）
+/.venv/
+/venv/
+/env/
+
+# 数据集、训练权重与实验产物（体积大，不入库；仅根目录，避免误伤 src/data 与 src/env）
+/data/
+/datasets/
+/checkpoints/
+/outputs/
+/runs/
+/wandb/
+*.ckpt
+*.pt
+*.pth
+*.zarr/
+*.mp4
+*.avi
+
+# 保留 docs/figures 下的展示图片与 GIF，其余临时图忽略
+/tmp/
+/logs/
+*.log
+
+# Jupyter
+.ipynb_checkpoints/
+
+# 系统与编辑器
+.DS_Store
+.vscode/
+.idea/
