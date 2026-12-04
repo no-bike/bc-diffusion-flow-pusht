@@ -28,6 +28,22 @@
 
 ---
 
+## 闭环仿真 Rollout 实录（真实模型推理录制）
+
+### 1. 三大范式 Image 模式对比（同一套 22.77M 视觉骨架）
+
+| BC (MSE, NFE=1) — 多模态卡边失败 | Diffusion (DDPM-100) — 144 步成功（747ms） | Flow Matching (**仅 5 步 Euler**) — 成功（38.8ms / 25.7Hz） |
+| :---: | :---: | :---: |
+| ![BC 失败实录](docs/figures/gif_bc_image_fail.gif) | ![Diffusion 成功实录](docs/figures/gif_diffusion_image_ddpm100_success.gif) | ![Flow 5步成功实录](docs/figures/gif_flow_image_nfe5_success.gif) |
+
+### 2. State 5 步极速成功 & 视觉 OOD 模型第一视角
+
+| Flow State (**仅 5 步 Euler**, 0.995 分) | OOD 高斯噪点（模型视角）— 依然成功 | OOD 局部黑块遮挡（模型视角）— 坐标劫持失败 |
+| :---: | :---: | :---: |
+| ![Flow State 5步成功](docs/figures/gif_flow_state_nfe5_success.gif) | ![OOD 高斯噪点成功](docs/figures/gif_flow_ood_noise_success.gif) | ![OOD 局部遮挡失败](docs/figures/gif_flow_ood_cutout_fail.gif) |
+
+---
+
 ## 核心实验结果与高清图表（NVIDIA L4 实测）
 
 ### 实验 1 & 2：三范式同骨架公平对比与 NFE–延迟帕累托曲线
