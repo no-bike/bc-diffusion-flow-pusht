@@ -57,6 +57,10 @@ def slice_episode_with_padding(
     if ep_len <= 0:
         raise ValueError("轨迹长度必须 >= 1")
 
+    # 快速路径（占 ~95% 样本）：完全不越界时直接返回零拷贝连续切片，省去 fancy indexing 开销
+    if start >= 0 and end <= ep_len:
+        return ep_array[start:end]
+
     logic_indices = np.arange(start, end)
     clipped_indices = np.clip(logic_indices, 0, ep_len - 1)
     return ep_array[clipped_indices]
@@ -144,6 +148,27 @@ class PushTDataset(Dataset):
         else:
             self.normalizers = normalizers
 
+        # 性能优化：一次性提前矢量归一化全量低维数据，并将图像提前转置为 CHW uint8，
+        # 彻底消除 DataLoader __getitem__ 中每步数百次的重复计算与内存拷贝！
+        self.episodes_cached: List[Dict[str, np.ndarray]] = []
+        for ep in self.episodes:
+            cached: Dict[str, np.ndarray] = {
+                "action": np.ascontiguousarray(
+                    self.normalizers["action"].normalize(ep["action"]), dtype=np.float32
+                ),
+            }
+            if self.obs_mode == "state":
+                cached["obs"] = np.ascontiguousarray(
+                    self.normalizers["obs"].normalize(ep["state"]), dtype=np.float32
+                )
+            else:
+                cached["agent_pos"] = np.ascontiguousarray(
+                    self.normalizers["agent_pos"].normalize(ep["agent_pos"]), dtype=np.float32
+                )
+                # [L, H, W, 3] -> [L, 3, H, W] uint8，既省 4 倍内存又省掉每次 transpose
+                cached["img_chw"] = np.ascontiguousarray(np.transpose(ep["img"], (0, 3, 1, 2)))
+            self.episodes_cached.append(cached)
+
     def _fit_normalizers(self) -> Dict[str, MinMaxNormalizer]:
         all_actions = np.concatenate([ep["action"] for ep in self.episodes], axis=0)
         norms = {"action": MinMaxNormalizer().fit(all_actions)}
@@ -180,31 +205,25 @@ class PushTDataset(Dataset):
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         ep_idx, local_t = self.sample_index[idx]
-        ep = self.episodes[ep_idx]
+        ep = self.episodes_cached[ep_idx]
 
         obs_start = local_t - (self.obs_horizon - 1)
         obs_end = local_t + 1
         act_start = local_t
         act_end = local_t + self.pred_horizon
 
-        action_chunk = slice_episode_with_padding(ep["action"], act_start, act_end)
-        action_norm = self.normalizers["action"].normalize(action_chunk)
-
+        action_norm = slice_episode_with_padding(ep["action"], act_start, act_end)
         sample: Dict[str, torch.Tensor] = {
-            "action": torch.from_numpy(action_norm).float(),  # [T_p, 2]
+            "action": torch.from_numpy(action_norm),  # [T_p, 2] float32
         }
 
         if self.obs_mode == "state":
-            obs_seq = slice_episode_with_padding(ep["state"], obs_start, obs_end)
-            obs_norm = self.normalizers["obs"].normalize(obs_seq)
-            sample["obs"] = torch.from_numpy(obs_norm).float()  # [T_o, 5]
+            obs_norm = slice_episode_with_padding(ep["obs"], obs_start, obs_end)
+            sample["obs"] = torch.from_numpy(obs_norm)  # [T_o, 5] float32
         else:
-            img_seq = slice_episode_with_padding(ep["img"], obs_start, obs_end)  # [T_o, H, W, 3]
-            # HWC uint8 [0, 255] -> CHW float32 [0.0, 1.0]
-            img_chw = np.transpose(img_seq, (0, 3, 1, 2)).astype(np.float32) / 255.0
-            pos_seq = slice_episode_with_padding(ep["agent_pos"], obs_start, obs_end)
-            pos_norm = self.normalizers["agent_pos"].normalize(pos_seq)
-            sample["image"] = torch.from_numpy(img_chw).float()      # [T_o, 3, H, W]
-            sample["agent_pos"] = torch.from_numpy(pos_norm).float() # [T_o, 2]
+            img_chw = slice_episode_with_padding(ep["img_chw"], obs_start, obs_end)  # [T_o, 3, H, W] uint8
+            pos_norm = slice_episode_with_padding(ep["agent_pos"], obs_start, obs_end)
+            sample["image"] = torch.from_numpy(img_chw).float().mul_(1.0 / 255.0)
+            sample["agent_pos"] = torch.from_numpy(pos_norm)  # [T_o, 2] float32
 
         return sample

@@ -71,6 +71,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--ema-decay", type=float, default=0.995)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--num-workers", type=int, default=0)
+    p.add_argument("--amp", action="store_true", help="CUDA 下开启自动混合精度（L4/A100 用 BF16，T4 用 FP16）")
 
     # 可选世界模型彩蛋
     p.add_argument("--use-world-model", action="store_true")
@@ -90,25 +91,37 @@ def main() -> None:
     set_seed(args.seed)
     device = resolve_device(args.device)
 
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
+
+    use_amp = bool(args.amp and device.type == "cuda")
+    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
+
     run_name = f"{args.policy}_{args.obs_mode}" + ("_wm" if args.use_world_model else "")
     out_dir = args.out_dir or (Path("outputs") / run_name)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"==> 启动训练: {run_name} | device={device} | total_steps={args.total_steps}")
+    amp_tag = f" | amp={str(amp_dtype).split('.')[-1]}" if use_amp else ""
+    print(f"==> 启动训练: {run_name} | device={device}{amp_tag} | total_steps={args.total_steps}")
     dataset = PushTDataset.from_zarr(
         zarr_path=args.zarr_path,
         obs_horizon=args.obs_horizon,
         pred_horizon=args.pred_horizon,
         obs_mode=args.obs_mode,
     )
-    loader = DataLoader(
-        dataset,
+    loader_kwargs = dict(
         batch_size=args.batch_size,
         shuffle=True,
         drop_last=True,
         num_workers=args.num_workers,
         pin_memory=(device.type == "cuda"),
     )
+    if args.num_workers > 0:
+        loader_kwargs["persistent_workers"] = True
+        loader_kwargs["prefetch_factor"] = 2
+    loader = DataLoader(dataset, **loader_kwargs)
 
     policy = build_policy(
         policy_type=args.policy,
@@ -181,13 +194,16 @@ def main() -> None:
         batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
 
         policy.train()
-        loss, metrics = policy.compute_loss(batch)
-
         optimizer.zero_grad(set_to_none=True)
-        loss.backward()
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+            loss, metrics = policy.compute_loss(batch)
+
+        scaler.scale(loss).backward()
         if args.grad_clip > 0:
+            scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(policy.parameters(), args.grad_clip)
-        optimizer.step()
+        scaler.step(optimizer)
+        scaler.update()
         scheduler.step()
         ema.update(policy)
 
