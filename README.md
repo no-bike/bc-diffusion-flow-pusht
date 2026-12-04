@@ -55,7 +55,7 @@ bc-diffusion-flow-pusht/
 ## 当前状态
 
 - [x] 完成项目选型、公平对比规范与最小仓库骨架初始化
-- [ ] 模块 1：PushT 数据集加载与 Action Chunking 滑窗
+- [x] 模块 1：PushT 数据集加载与 Action Chunking 滑窗
 - [ ] 模块 2：PushT 闭环评测器与视频/GIF 录制
 - [ ] 模块 3：共享观测编码器 + 共享 1D-UNet 骨干网络
 - [ ] 模块 4：BC (MSE) 基线训练与多模态失败案例复现
