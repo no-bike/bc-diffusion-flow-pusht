@@ -1,0 +1,22 @@
+[
+  {
+    "policy": "diffusion",
+    "obs_mode": "image",
+    "use_world_model": false,
+    "sampler": "ddpm",
+    "steps_arg": 100,
+    "effective_nfe": 100,
+    "obs_horizon": 2,
+    "pred_horizon": 16,
+    "action_horizon": 8,
+    "ood_mode": "none",
+    "ood_severity": 1.0,
+    "num_episodes": 50,
+    "success_rate": 0.24,
+    "mean_max_reward": 0.7718020727737932,
+    "mean_max_coverage": 0.7355985206547271,
+    "mean_steps": 276.64,
+    "mean_infer_ms": 746.7382874939442,
+    "control_hz": 1.3391572613157454
+  }
+]

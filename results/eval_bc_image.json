@@ -1,0 +1,22 @@
+[
+  {
+    "policy": "bc",
+    "obs_mode": "image",
+    "use_world_model": false,
+    "sampler": "direct",
+    "steps_arg": 1,
+    "effective_nfe": 1,
+    "obs_horizon": 2,
+    "pred_horizon": 16,
+    "action_horizon": 8,
+    "ood_mode": "none",
+    "ood_severity": 1.0,
+    "num_episodes": 50,
+    "success_rate": 0.18,
+    "mean_max_reward": 0.6150560328194414,
+    "mean_max_coverage": 0.5853978328374708,
+    "mean_steps": 281.26,
+    "mean_infer_ms": 11.415192344398813,
+    "control_hz": 87.60255366968725
+  }
+]
