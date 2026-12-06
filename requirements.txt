@@ -1,21 +1,22 @@
-# 核心深度学习框架（本机 macOS MPS / Colab CUDA 均适用）
+# 核心深度学习框架（按本机实测版本锁定下界与关键仿真包精确版本，防止动力学漂移）
 torch>=2.2.0
 torchvision>=0.17.0
-numpy>=1.24.0,<2.0.0
+numpy==1.26.4
 
-# PushT 仿真环境与数据读取
+# PushT 仿真环境与数据读取（精确锁定 gym-pusht==0.1.8 与 pymunk==6.11.1 确保开环逐帧 0.00px 一致）
 gymnasium>=0.29.1
-gym-pusht>=0.1.5
-pymunk>=6.6.0
-pygame>=2.5.2
+gym-pusht==0.1.8
+pymunk==6.11.1
+pygame==2.6.1
 shapely>=2.0.0
-zarr>=2.16.0,<3.0.0
+zarr==2.18.7
 huggingface-hub>=0.23.0
 
-# 训练辅助、配置与可视化
+# 训练辅助、统计检验与可视化
 einops>=0.7.0
 tqdm>=4.66.0
 pyyaml>=6.0.1
+scipy>=1.11.4
 matplotlib>=3.8.0
 imageio[ffmpeg]>=2.34.0
 scikit-image>=0.22.0

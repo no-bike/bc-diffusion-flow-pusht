@@ -1,4 +1,4 @@
-"""统一 Checkpoint 保存与加载（同时打包 EMA 权重、归一化统计量与模型超参）。"""
+"""统一 Checkpoint 保存与加载（打包 EMA 权重、归一化统计量、训练步数与全部对照开关）。"""
 
 from __future__ import annotations
 
@@ -39,9 +39,10 @@ def load_checkpoint(
     device: str | torch.device = "cpu",
     use_ema: bool = True,
 ) -> Tuple[BasePolicy, Dict[str, MinMaxNormalizer], Dict[str, Any]]:
-    """一键恢复策略模型（默认加载 EMA 权重）、归一化器字典和训练配置。"""
+    """一键恢复策略模型、归一化器字典和训练配置（附带 _ckpt_step）。"""
     ckpt = torch.load(str(ckpt_path), map_location=device, weights_only=False)
-    cfg = ckpt["config"]
+    cfg = dict(ckpt["config"])
+    cfg["_ckpt_step"] = int(ckpt.get("step", -1))
 
     policy = build_policy(
         policy_type=cfg["policy_type"],
@@ -53,9 +54,14 @@ def load_checkpoint(
         cond_dim=cfg.get("cond_dim", 256),
         down_dims=tuple(cfg.get("down_dims", (128, 256, 512))),
         pretrained_vision=False,
+        use_bn=cfg.get("use_bn", False),
+        high_res_feat=cfg.get("high_res_feat", False),
         use_world_model=cfg.get("use_world_model", False),
         wm_loss_weight=cfg.get("wm_loss_weight", 0.1),
+        wm_alignment=cfg.get("wm_alignment", "causal"),
         num_train_steps=cfg.get("num_train_steps", 100),
+        time_scale=cfg.get("time_scale", 100.0),
+        clip_sample=cfg.get("clip_sample", True),
     )
 
     state_key = "ema_state_dict" if (use_ema and "ema_state_dict" in ckpt) else "policy_state_dict"

@@ -48,3 +48,20 @@ def test_conditional_unet1d_arbitrary_horizons(pred_horizon: int):
     assert out.shape == (4, pred_horizon, 2)
     out.pow(2).mean().backward()
     assert x.grad is not None and torch.isfinite(x.grad).all()
+
+
+def test_image_encoder_bn_and_high_res_6x6_controls():
+    """验证审查对照开关：use_bn=True 保留 BatchNorm2d，high_res_feat=True 输出 6x6 特征图。"""
+    enc_bn = build_obs_encoder(obs_mode="image", obs_horizon=2, use_bn=True)
+    bn_layers = [m for m in enc_bn.modules() if isinstance(m, nn.BatchNorm2d)]
+    assert len(bn_layers) > 0
+
+    enc_6x6 = build_obs_encoder(obs_mode="image", obs_horizon=2, high_res_feat=True)
+    assert enc_6x6.feat_hw == 6
+    imgs = torch.rand(2, 2, 3, 96, 96)
+    pos = torch.randn(2, 2, 2)
+    feat = enc_6x6.backbone(imgs[:, 0])
+    assert feat.shape == (2, 512, 6, 6)
+    kp = enc_6x6.extract_spatial_keypoints(imgs[:, 0])
+    assert kp.shape == (2, 512, 2)
+    assert enc_6x6({"image": imgs, "agent_pos": pos}).shape == (2, 256)

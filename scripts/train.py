@@ -1,11 +1,11 @@
-"""统一训练入口：支持 BC / Diffusion Policy / Flow Matching Policy 公平同骨架训练。
+"""统一训练入口：严格隔离 train/val 轨迹划分与独立选模种子，支持全部审查对照开关。
 
-用法示例：
-  # 本机快速验证（State 模式）
-  python scripts/train.py --policy flow --obs-mode state --total-steps 4000 --eval-every 1000
-
-  # Colab GPU 完整主实验（Image 模式）
-  python scripts/train.py --policy flow --obs-mode image --total-steps 30000 --batch-size 64
+核心修复（对照 10 号审查文档第 1、2 节）：
+1. 默认按固定种子留出 20 条轨迹做验证集（--val-episodes 20），归一化统计量仅在训练局上拟合；
+2. 每 --val-every 1000 步计算留出验证集上的 val_loss 并记录进 train_history.json；
+3. 中途闭环选 best.pt 改用独立验证种子 --eval-seed-start 200000（绝不碰测试种子 100000..100049）；
+4. 开启 --use-world-model 时，Dataset 自动启用 return_next_obs=True 实现严格前向因果对齐 (z_t, a_t) -> z_{t+1}；
+5. 支持全部对照开关：--use-bn、--high-res-feat、--time-scale、--wm-alignment。
 """
 
 from __future__ import annotations
@@ -13,9 +13,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Dict
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
@@ -25,10 +27,21 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from src.data import PushTDataset
+from src.data import PushTDataset, load_pusht_zarr, split_episode_indices
 from src.env import PushTEvaluator
 from src.policies import build_policy
 from src.utils import EMAModel, resolve_device, save_checkpoint, set_seed
+
+
+def _get_git_commit() -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "-C", str(ROOT_DIR), "rev-parse", "--short", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return "unknown"
 
 
 def build_cosine_lr_scheduler(
@@ -36,8 +49,6 @@ def build_cosine_lr_scheduler(
     warmup_steps: int,
     total_steps: int,
 ) -> torch.optim.lr_scheduler.LambdaLR:
-    """线性 Warmup + 余弦退火学习率调度。"""
-
     def lr_lambda(step: int) -> float:
         if step < warmup_steps:
             return float(step + 1) / float(max(1, warmup_steps))
@@ -47,14 +58,61 @@ def build_cosine_lr_scheduler(
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
+@torch.no_grad()
+def evaluate_val_loss(
+    policy: torch.nn.Module,
+    val_loader: DataLoader,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    use_amp: bool,
+    max_batches: int = 20,
+) -> Dict[str, float]:
+    """在留出验证轨迹上计算固定批数的验证损失（用固定种子确保不同 step 间噪声可比）。"""
+    was_training = policy.training
+    policy.eval()
+    # 保存并固定局部随机数，避免 Diffusion/Flow 验证 loss 因随机时间步采样剧烈抖动
+    rng_cpu = torch.get_rng_state()
+    rng_cuda = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    torch.manual_seed(12345)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(12345)
+
+    sums: Dict[str, float] = {}
+    count = 0
+    try:
+        for i, batch in enumerate(val_loader):
+            if i >= max_batches:
+                break
+            batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                _, metrics = policy.compute_loss(batch)
+            for k, v in metrics.items():
+                sums[k] = sums.get(k, 0.0) + float(v)
+            count += 1
+    finally:
+        torch.set_rng_state(rng_cpu)
+        if rng_cuda is not None:
+            torch.cuda.set_rng_state_all(rng_cuda)
+        if was_training:
+            policy.train()
+
+    if count == 0:
+        return {}
+    return {f"val_{k}": v / count for k, v in sums.items()}
+
+
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="PushT 三范式公平对比训练脚本")
+    p = argparse.ArgumentParser(description="PushT 三范式公平对比训练脚本（带验证集划分与独立选模种子）")
     p.add_argument("--policy", type=str, required=True, choices=["bc", "diffusion", "flow"])
     p.add_argument("--obs-mode", type=str, default="state", choices=["state", "image"])
     p.add_argument("--zarr-path", type=Path, default=Path("data/pusht_cchi_v7_replay.zarr"))
-    p.add_argument("--out-dir", type=Path, default=None, help="默认 outputs/{policy}_{obs_mode}")
+    p.add_argument("--out-dir", type=Path, default=None)
 
-    # Horizon 与网络骨架超参（三范式锁死同一组默认值）
+    # 数据划分（默认留 20 局做验证集，防止泄漏）
+    p.add_argument("--val-episodes", type=int, default=20, help="留出验证轨迹局数（0 表示全量训练）")
+    p.add_argument("--split-seed", type=int, default=42)
+
+    # Horizon 与网络骨架超参
     p.add_argument("--obs-horizon", type=int, default=2)
     p.add_argument("--pred-horizon", type=int, default=16)
     p.add_argument("--action-horizon", type=int, default=8)
@@ -62,7 +120,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cond-dim", type=int, default=256)
     p.add_argument("--frame-latent-dim", type=int, default=128)
 
-    # 训练超参（按总步数对齐，保证公平对比）
+    # 审查对照开关
+    p.add_argument("--use-bn", action="store_true", help="Image 模式保留 ResNet18 原生 BatchNorm2d（对照实验）")
+    p.add_argument("--high-res-feat", action="store_true", help="Image 模式将特征图从 3x3 提升为 6x6（对照实验）")
+    p.add_argument("--time-scale", type=float, default=100.0, help="Flow Matching 时间编码缩放倍率（消融用）")
+
+    # 训练超参
     p.add_argument("--total-steps", type=int, default=15000)
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--lr", type=float, default=1e-4)
@@ -73,14 +136,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-workers", type=int, default=0)
     p.add_argument("--amp", action="store_true", help="CUDA 下开启自动混合精度（L4/A100 用 BF16，T4 用 FP16）")
 
-    # 可选世界模型彩蛋
+    # 可选世界模型彩蛋（默认严格前向因果对齐）
     p.add_argument("--use-world-model", action="store_true")
     p.add_argument("--wm-loss-weight", type=float, default=0.1)
+    p.add_argument("--wm-alignment", type=str, default="causal", choices=["causal", "legacy_buggy"])
 
-    # 中途闭环评测配置
-    p.add_argument("--eval-every", type=int, default=3000)
-    p.add_argument("--eval-episodes", type=int, default=10)
-    p.add_argument("--eval-steps", type=int, default=10, help="中途评测的推理步数 (DDIM/Flow)")
+    # 验证与独立闭环选模配置（注意：选模默认从 200000 起，绝不碰 100000 起测试集！）
+    p.add_argument("--val-every", type=int, default=1000, help="每隔多少步计算留出验证集 loss")
+    p.add_argument("--eval-every", type=int, default=5000)
+    p.add_argument("--eval-episodes", type=int, default=20)
+    p.add_argument("--eval-seed-start", type=int, default=200000, help="独立选模种子起点（严禁与最终测试种子重叠）")
+    p.add_argument("--eval-steps", type=int, default=10)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", type=str, default="auto")
     return p.parse_args()
@@ -105,12 +171,38 @@ def main() -> None:
 
     amp_tag = f" | amp={str(amp_dtype).split('.')[-1]}" if use_amp else ""
     print(f"==> 启动训练: {run_name} | device={device}{amp_tag} | total_steps={args.total_steps}")
-    dataset = PushTDataset.from_zarr(
-        zarr_path=args.zarr_path,
+
+    raw_data = load_pusht_zarr(args.zarr_path, load_images=(args.obs_mode == "image"))
+    num_episodes = len(raw_data["episode_ends"])
+    train_ids, val_ids = split_episode_indices(
+        num_episodes=num_episodes,
+        val_episodes=args.val_episodes,
+        seed=args.split_seed,
+    )
+    need_next_obs = bool(args.use_world_model and args.wm_alignment == "causal")
+
+    train_dataset = PushTDataset(
+        raw_data=raw_data,
         obs_horizon=args.obs_horizon,
         pred_horizon=args.pred_horizon,
         obs_mode=args.obs_mode,
+        episode_indices=train_ids,
+        normalizers=None,  # 严格仅在训练集局上拟合归一化统计量
+        return_next_obs=need_next_obs,
     )
+    val_loader = None
+    if val_ids:
+        val_dataset = PushTDataset(
+            raw_data=raw_data,
+            obs_horizon=args.obs_horizon,
+            pred_horizon=args.pred_horizon,
+            obs_mode=args.obs_mode,
+            episode_indices=val_ids,
+            normalizers=train_dataset.normalizers,  # 验证集复用训练集统计量
+            return_next_obs=need_next_obs,
+        )
+        val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, drop_last=False)
+
     loader_kwargs = dict(
         batch_size=args.batch_size,
         shuffle=True,
@@ -121,7 +213,7 @@ def main() -> None:
     if args.num_workers > 0:
         loader_kwargs["persistent_workers"] = True
         loader_kwargs["prefetch_factor"] = 2
-    loader = DataLoader(dataset, **loader_kwargs)
+    loader = DataLoader(train_dataset, **loader_kwargs)
 
     policy = build_policy(
         policy_type=args.policy,
@@ -131,18 +223,19 @@ def main() -> None:
         frame_latent_dim=args.frame_latent_dim,
         cond_dim=args.cond_dim,
         down_dims=tuple(args.down_dims),
+        use_bn=args.use_bn,
+        high_res_feat=args.high_res_feat,
         use_world_model=args.use_world_model,
         wm_loss_weight=args.wm_loss_weight,
+        wm_alignment=args.wm_alignment,  # type: ignore[arg-type]
+        time_scale=args.time_scale,
     ).to(device)
     ema = EMAModel(policy, max_decay=args.ema_decay)
 
     print(
-        f"==> 数据样本: {len(dataset)} | 核心参数量: {policy.count_parameters():,}"
-        + (
-            f" (含世界模型: {policy.count_parameters(include_world_model=True):,})"
-            if args.use_world_model
-            else ""
-        )
+        f"==> 轨迹划分: train={len(train_ids)} 局 ({len(train_dataset)} 样本), "
+        f"val={len(val_ids)} 局 | 核心参数量: {policy.count_parameters():,}"
+        + (f" | wm={args.wm_alignment}" if args.use_world_model else "")
     )
 
     optimizer = torch.optim.AdamW(
@@ -151,12 +244,13 @@ def main() -> None:
     scheduler = build_cosine_lr_scheduler(optimizer, args.warmup_steps, args.total_steps)
 
     evaluator = PushTEvaluator(
-        normalizers=dataset.normalizers,
+        normalizers=train_dataset.normalizers,
         obs_mode=args.obs_mode,
         obs_horizon=args.obs_horizon,
         action_horizon=args.action_horizon,
         max_steps=300,
         device=device,
+        seed_policy_per_episode=True,
     )
 
     config = {
@@ -169,16 +263,26 @@ def main() -> None:
         "frame_latent_dim": args.frame_latent_dim,
         "cond_dim": args.cond_dim,
         "down_dims": list(args.down_dims),
+        "use_bn": args.use_bn,
+        "high_res_feat": args.high_res_feat,
+        "time_scale": args.time_scale,
         "use_world_model": args.use_world_model,
         "wm_loss_weight": args.wm_loss_weight,
+        "wm_alignment": args.wm_alignment,
         "num_train_steps": 100,
         "total_steps": args.total_steps,
         "batch_size": args.batch_size,
         "lr": args.lr,
         "seed": args.seed,
+        "split_seed": args.split_seed,
+        "train_episode_indices": train_ids,
+        "val_episode_indices": val_ids,
+        "eval_seed_start": args.eval_seed_start,
+        "git_commit": _get_git_commit(),
+        "torch_version": torch.__version__,
     }
 
-    history = {"train_loss": [], "eval_logs": []}
+    history = {"config": config, "train_loss": [], "val_loss": [], "eval_logs": []}
     best_reward = -1.0
     data_iter = iter(loader)
     t_start = time.perf_counter()
@@ -214,8 +318,16 @@ def main() -> None:
                 lr=f"{scheduler.get_last_lr()[0]:.1e}",
             )
 
+        if val_loader is not None and args.val_every > 0 and (step % args.val_every == 0 or step == args.total_steps):
+            val_metrics = evaluate_val_loss(ema.model, val_loader, device, amp_dtype, use_amp)
+            history["val_loss"].append({"step": step, **val_metrics})
+            tqdm.write(
+                f"[Val  {step:5d}] train_loss={metrics['action_loss']:.5f} | "
+                f"val_loss={val_metrics.get('val_action_loss', float('nan')):.5f}"
+            )
+
         if args.eval_every > 0 and (step % args.eval_every == 0 or step == args.total_steps):
-            eval_seeds = range(100000, 100000 + args.eval_episodes)
+            eval_seeds = range(args.eval_seed_start, args.eval_seed_start + args.eval_episodes)
             summary = evaluator.evaluate(
                 ema.model,
                 seeds=eval_seeds,
@@ -223,6 +335,9 @@ def main() -> None:
             )
             log_item = {
                 "step": step,
+                "eval_seed_start": args.eval_seed_start,
+                "num_episodes": summary["num_episodes"],
+                "num_success": summary["num_success"],
                 "success_rate": summary["success_rate"],
                 "mean_max_reward": summary["mean_max_reward"],
                 "mean_max_coverage": summary["mean_max_coverage"],
@@ -231,10 +346,10 @@ def main() -> None:
             }
             history["eval_logs"].append(log_item)
             tqdm.write(
-                f"[Step {step:5d}] SR={summary['success_rate']*100:5.1f}% | "
+                f"[Step {step:5d} | ValSeeds {args.eval_seed_start}..] "
+                f"SR={summary['success_rate']*100:5.1f}% ({summary['num_success']}/{summary['num_episodes']}) | "
                 f"Reward={summary['mean_max_reward']:.3f} | "
-                f"Cov={summary['mean_max_coverage']:.3f} | "
-                f"Infer={summary['mean_infer_ms']:.2f}ms"
+                f"Cov={summary['mean_max_coverage']:.3f}"
             )
 
             if summary["mean_max_reward"] >= best_reward:
@@ -243,7 +358,7 @@ def main() -> None:
                     out_dir / "best.pt",
                     policy,
                     ema.model,
-                    dataset.normalizers,
+                    train_dataset.normalizers,
                     config,
                     step=step,
                     metrics=log_item,
@@ -253,7 +368,7 @@ def main() -> None:
         out_dir / "last.pt",
         policy,
         ema.model,
-        dataset.normalizers,
+        train_dataset.normalizers,
         config,
         step=args.total_steps,
         metrics=history["eval_logs"][-1] if history["eval_logs"] else {},
@@ -263,7 +378,7 @@ def main() -> None:
     )
     print(
         f"==> 训练完成！耗时 {(time.perf_counter() - t_start)/60:.1f} min | "
-        f"最优闭环 Reward={best_reward:.3f} | 输出目录: {out_dir}"
+        f"最优验证闭环 Reward={best_reward:.3f} | 输出目录: {out_dir}"
     )
 
 

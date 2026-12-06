@@ -7,6 +7,11 @@
   - 动作块（长 T_p）：取当前到未来 [local_t, local_t + 1, ..., local_t + T_p - 1]
     * 轨迹结尾不够 T_p 步时，用最后一帧动作重复填充（教会策略推到位后稳住不动）
   - 严禁跨 episode 边界拼接两条不同轨迹的数据！
+
+世界模型前向因果对齐约定（return_next_obs=True 时启用）：
+  - 动作 a_t 是在观察到 s_t 之后执行的动作，驱动物理环境从 s_t 转移到 s_{t+1}；
+  - 因此单步前向动力学预测严格为 (z_t, a_t) -> z_{t+1}；
+  - 轨迹末尾帧 local_t == L - 1 不存在真实的 s_{t+1}，在 return_next_obs=True 时直接丢弃，绝不填充伪标签。
 """
 
 from __future__ import annotations
@@ -24,13 +29,25 @@ ObsMode = Literal["state", "image"]
 
 
 def build_episode_ranges(episode_ends: np.ndarray) -> List[Tuple[int, int]]:
-    """根据 episode_ends 构造每条轨迹的左闭右开区间 [(ep_start, ep_end), ...]。
-
-    例如 episode_ends = [100, 230] -> [(0, 100), (100, 230)]。
-    """
+    """根据 episode_ends 构造每条轨迹的左闭右开区间 [(ep_start, ep_end), ...]。"""
     ends = np.asarray(episode_ends, dtype=np.int64)
     starts = np.concatenate([[0], ends[:-1]])
     return [(int(s), int(e)) for s, e in zip(starts, ends)]
+
+
+def split_episode_indices(
+    num_episodes: int,
+    val_episodes: int = 20,
+    seed: int = 42,
+) -> Tuple[List[int], List[int]]:
+    """按固定随机种子将轨迹编号划分为互斥的 (train_ids, val_ids)，防止轨迹级泄漏。"""
+    if val_episodes < 0 or val_episodes >= num_episodes:
+        raise ValueError(f"val_episodes 必须满足 0 <= val_episodes < {num_episodes}，当前为 {val_episodes}")
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(num_episodes).tolist()
+    val_ids = sorted(perm[:val_episodes])
+    train_ids = sorted(perm[val_episodes:])
+    return train_ids, val_ids
 
 
 def slice_episode_with_padding(
@@ -38,26 +55,12 @@ def slice_episode_with_padding(
     start: int,
     end: int,
 ) -> np.ndarray:
-    """在单条轨迹数组 ep_array（长度 L）上切取逻辑区间 [start, end)，越界用边界帧重复填充。
-
-    示例（假设 L = 5，索引为 0, 1, 2, 3, 4）：
-      - 开头越界：start = -1, end = 1  -> 逻辑下标 [-1, 0] -> clip 到 [0, 0] -> 取 [ep[0], ep[0]]
-      - 正常区间：start = 1,  end = 3  -> 逻辑下标 [1, 2]  -> 取 [ep[1], ep[2]]
-      - 结尾越界：start = 3,  end = 7  -> 逻辑下标 [3, 4, 5, 6] -> clip 到 [3, 4, 4, 4]
-
-    Args:
-        ep_array: 单条轨迹的数据数组，形状 [L, ...]（L >= 1）。
-        start: 逻辑起始下标（允许 < 0）。
-        end: 逻辑结束下标（左闭右开，允许 > L）。
-
-    Returns:
-        切片后的数组，形状 [end - start, ...]。
-    """
+    """在单条轨迹数组 ep_array（长度 L）上切取逻辑区间 [start, end)，越界用边界帧重复填充。"""
     ep_len = len(ep_array)
     if ep_len <= 0:
         raise ValueError("轨迹长度必须 >= 1")
 
-    # 快速路径（占 ~95% 样本）：完全不越界时直接返回零拷贝连续切片，省去 fancy indexing 开销
+    # 快速路径（占 ~95% 样本）：完全不越界时直接返回零拷贝连续切片
     if start >= 0 and end <= ep_len:
         return ep_array[start:end]
 
@@ -77,7 +80,6 @@ def load_pusht_zarr(zarr_path: str | Path, load_images: bool = True) -> Dict[str
         "episode_ends": np.asarray(root["meta"]["episode_ends"][:], dtype=np.int64),
     }
     if load_images:
-        # 官方 zarr 里的图像可能是 float32 [0, 255] 或 uint8 [0, 255]，统一转 uint8 省 4 倍内存
         img = root["data"]["img"][:]
         if img.dtype != np.uint8:
             img = np.clip(np.rint(img), 0, 255).astype(np.uint8)
@@ -86,7 +88,7 @@ def load_pusht_zarr(zarr_path: str | Path, load_images: bool = True) -> Dict[str
 
 
 class PushTDataset(Dataset):
-    """PushT 模仿学习数据集，统一支持 state 与 image 两种观测模式。"""
+    """PushT 模仿学习数据集，统一支持 state/image 双模式、train/val 划分与前向世界模型目标帧。"""
 
     def __init__(
         self,
@@ -96,6 +98,7 @@ class PushTDataset(Dataset):
         obs_mode: ObsMode = "state",
         episode_indices: List[int] | None = None,
         normalizers: Dict[str, MinMaxNormalizer] | None = None,
+        return_next_obs: bool = False,
     ) -> None:
         """
         Args:
@@ -103,9 +106,11 @@ class PushTDataset(Dataset):
                       以及（image 模式下）"img" [N, H, W, 3] 的字典。
             obs_horizon: 观测窗口长度 T_o（默认 2）。
             pred_horizon: 预测动作块长度 T_p（默认 16）。
-            obs_mode: "state"（5维低维状态）或 "image"（RGB 图像 + 2维 agent_pos）。
-            episode_indices: 可选，指定使用哪些轨迹编号（用于划分 train / val 轨迹，防止数据泄漏）。
-            normalizers: 可选，传入在训练集上拟合好的归一化器字典；为 None 时在当前数据上自动拟合。
+            obs_mode: "state" 或 "image"。
+            episode_indices: 指定使用哪些轨迹编号（用于严格划分 train / val 轨迹）。
+            normalizers: 传入在训练集上拟合好的归一化器字典；为 None 时在当前数据上自动拟合。
+            return_next_obs: 为 True 时额外返回下一帧真实观测（用于真正的前向单步预测
+                             (z_t, a_t) -> z_{t+1}），同时自动丢弃每条轨迹的末帧。
         """
         super().__init__()
         if obs_mode not in ("state", "image"):
@@ -116,15 +121,15 @@ class PushTDataset(Dataset):
         self.obs_horizon = obs_horizon
         self.pred_horizon = pred_horizon
         self.obs_mode = obs_mode
+        self.return_next_obs = return_next_obs
 
         all_ranges = build_episode_ranges(raw_data["episode_ends"])
         selected_ids = (
             list(range(len(all_ranges))) if episode_indices is None else list(episode_indices)
         )
+        self.episode_indices = selected_ids
 
-        # 按轨迹拆开存储视图（零拷贝切片），彻底杜绝跨 episode 越界读取
         self.episodes: List[Dict[str, np.ndarray]] = []
-        # 样本索引表：每项为 (ep_idx_in_self, local_t)
         self.sample_index: List[Tuple[int, int]] = []
 
         for local_ep_id, global_ep_id in enumerate(selected_ids):
@@ -139,17 +144,18 @@ class PushTDataset(Dataset):
 
             self.episodes.append(ep_dict)
             ep_len = ep_end - ep_start
-            for local_t in range(ep_len):
+            # 若需要真实的下一步观测 s_{t+1}，丢弃轨迹最后一帧（不存在真实 s_{L}）
+            max_t = (ep_len - 1) if return_next_obs else ep_len
+            for local_t in range(max(0, max_t)):
                 self.sample_index.append((local_ep_id, local_t))
 
-        # 拟合或复用归一化器（仅用当前选中的轨迹统计，避免验证集泄漏）
+        # 仅在当前选中的轨迹上拟合归一化器（验证集必须传入训练集的 normalizers）
         if normalizers is None:
             self.normalizers = self._fit_normalizers()
         else:
             self.normalizers = normalizers
 
-        # 性能优化：一次性提前矢量归一化全量低维数据，并将图像提前转置为 CHW uint8，
-        # 彻底消除 DataLoader __getitem__ 中每步数百次的重复计算与内存拷贝！
+        # 性能优化：一次性提前矢量归一化全量低维数据，并将图像提前转置为 CHW uint8
         self.episodes_cached: List[Dict[str, np.ndarray]] = []
         for ep in self.episodes:
             cached: Dict[str, np.ndarray] = {
@@ -165,7 +171,6 @@ class PushTDataset(Dataset):
                 cached["agent_pos"] = np.ascontiguousarray(
                     self.normalizers["agent_pos"].normalize(ep["agent_pos"]), dtype=np.float32
                 )
-                # [L, H, W, 3] -> [L, 3, H, W] uint8，既省 4 倍内存又省掉每次 transpose
                 cached["img_chw"] = np.ascontiguousarray(np.transpose(ep["img"], (0, 3, 1, 2)))
             self.episodes_cached.append(cached)
 
@@ -189,6 +194,7 @@ class PushTDataset(Dataset):
         obs_mode: ObsMode = "state",
         episode_indices: List[int] | None = None,
         normalizers: Dict[str, MinMaxNormalizer] | None = None,
+        return_next_obs: bool = False,
     ) -> "PushTDataset":
         raw_data = load_pusht_zarr(zarr_path, load_images=(obs_mode == "image"))
         return cls(
@@ -198,6 +204,7 @@ class PushTDataset(Dataset):
             obs_mode=obs_mode,
             episode_indices=episode_indices,
             normalizers=normalizers,
+            return_next_obs=return_next_obs,
         )
 
     def __len__(self) -> int:
@@ -220,10 +227,18 @@ class PushTDataset(Dataset):
         if self.obs_mode == "state":
             obs_norm = slice_episode_with_padding(ep["obs"], obs_start, obs_end)
             sample["obs"] = torch.from_numpy(obs_norm)  # [T_o, 5] float32
+            if self.return_next_obs:
+                # 真实下一步观测 s_{t+1}，形状 [1, 5]，与 obs 序列格式统一
+                sample["next_obs"] = torch.from_numpy(ep["obs"][local_t + 1 : local_t + 2])
         else:
-            img_chw = slice_episode_with_padding(ep["img_chw"], obs_start, obs_end)  # [T_o, 3, H, W] uint8
+            img_chw = slice_episode_with_padding(ep["img_chw"], obs_start, obs_end)
             pos_norm = slice_episode_with_padding(ep["agent_pos"], obs_start, obs_end)
             sample["image"] = torch.from_numpy(img_chw).float().mul_(1.0 / 255.0)
             sample["agent_pos"] = torch.from_numpy(pos_norm)  # [T_o, 2] float32
+            if self.return_next_obs:
+                next_img = ep["img_chw"][local_t + 1 : local_t + 2]  # [1, 3, H, W]
+                next_pos = ep["agent_pos"][local_t + 1 : local_t + 2]  # [1, 2]
+                sample["next_image"] = torch.from_numpy(next_img).float().mul_(1.0 / 255.0)
+                sample["next_agent_pos"] = torch.from_numpy(next_pos)
 
         return sample

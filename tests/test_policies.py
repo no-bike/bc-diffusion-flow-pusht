@@ -12,9 +12,12 @@ def _make_batch(obs_mode: str = "state", batch_size: int = 4, obs_horizon: int =
     batch = {"action": torch.rand(batch_size, pred_horizon, 2) * 2 - 1}
     if obs_mode == "state":
         batch["obs"] = torch.rand(batch_size, obs_horizon, 5) * 2 - 1
+        batch["next_obs"] = torch.rand(batch_size, 1, 5) * 2 - 1
     else:
         batch["image"] = torch.rand(batch_size, obs_horizon, 3, 96, 96)
         batch["agent_pos"] = torch.rand(batch_size, obs_horizon, 2) * 2 - 1
+        batch["next_image"] = torch.rand(batch_size, 1, 3, 96, 96)
+        batch["next_agent_pos"] = torch.rand(batch_size, 1, 2) * 2 - 1
     return batch
 
 
@@ -98,3 +101,34 @@ def test_flow_matching_exact_straight_line_ode_recovery():
             torch.manual_seed(0)
             pred = policy.predict_action(obs, num_inference_steps=nfe, solver=solver)
             assert torch.allclose(pred, target_x, atol=1e-5), f"{solver} NFE={nfe} 未精确还原！"
+
+
+def test_world_model_causal_alignment_receives_exact_causal_action():
+    """10 号审查第 2.4 节第 3 条：验证世界模型预测器输入是 (z_t, a_t) 且目标是 z_{t+1}，绝不错位一帧。"""
+    captured = {}
+    pol = build_policy(
+        "flow",
+        obs_mode="state",
+        down_dims=(32, 64, 128),
+        use_world_model=True,
+        wm_alignment="causal",
+    )
+    assert pol.world_model is not None
+
+    orig_predict = pol.world_model.predict_next_latent
+
+    def spy_predict(z_curr, act):
+        captured["z_curr"] = z_curr.detach().clone()
+        captured["act"] = act.detach().clone()
+        return orig_predict(z_curr, act)
+
+    pol.world_model.predict_next_latent = spy_predict  # type: ignore[method-assign]
+
+    batch = _make_batch("state", batch_size=3, obs_horizon=2, pred_horizon=16)
+    with torch.no_grad():
+        expected_z_t = pol.obs_encoder.encode_frames(batch)[:, -1]
+    loss, metrics = pol.compute_loss(batch)
+    assert torch.isfinite(loss) and "wm_loss" in metrics
+    # 预测器收到的状态必须是当前帧 z_t（而非 z_{t-1}），动作必须是当前动作 a_t
+    assert torch.allclose(captured["z_curr"], expected_z_t, atol=1e-6)
+    assert torch.allclose(captured["act"], batch["action"][:, 0], atol=1e-6)

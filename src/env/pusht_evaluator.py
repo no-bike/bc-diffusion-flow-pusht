@@ -1,12 +1,12 @@
 """PushT 闭环仿真评测器（Receding Horizon Control 滚动时域控制）。
 
-三大关键设计保证与训练期 100% 对齐：
-1. 观测队列 Head Padding：env.reset() 后立即把第 0 帧复制 T_o 份填满队列，
-   与 PushTDataset 轨迹开头的重复首帧填充完全一致；
-2. 归一化统计量严格复用：使用训练集 fit 好的 normalizers，对观测做 normalize，
-   对策略吐出的 [-1, 1] 动作先 clamp 再 unnormalize 回 [0, 512] 物理坐标；
-3. Receding Horizon 控制：一次预测 T_p 步动作块，但只执行前 T_a（action_horizon）步，
-   然后立刻用最新观测重新规划，在平滑度与闭环纠错能力间取得平衡。
+关键设计说明：
+1. 环境物理步长为 0.1s（10 个 0.01s pymunk 子步）；当 T_a=8 时每 0.8s 重规划一次（重规划需求 1.25 Hz）。
+   统计字段 infer_throughput_hz = 1000 / mean_infer_ms 表示连续推理时的动作块吞吐率（chunks/s），
+   而非机械臂底层伺服控制频率。
+2. 按局配对随机种子：当 seed_policy_per_episode=True 时，每局开始前重置 torch.manual_seed(seed)，
+   使不同模型与不同 NFE 在同一环境种子上共享配对的策略初始噪声流，支持严格的逐局配对统计检验。
+3. 完整逐局统计：记录每局 success、max_reward、max_coverage、steps、mean/p95 延迟与相邻规划首步动作跳变距离。
 """
 
 from __future__ import annotations
@@ -16,37 +16,35 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Deque, Dict, Iterable, List, Optional, Protocol
+from typing import Any, Deque, Dict, Iterable, List, Optional, Protocol, Tuple
 
-# 无显示器服务器 / Colab / 后台评测时必须用 dummy 视频驱动，防止 pygame 弹窗崩溃
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 
 import gymnasium as gym
-import gym_pusht  # noqa: F401 - 注册 gym_pusht/PushT-v0 环境
+import gym_pusht  # noqa: F401
 import imageio.v2 as imageio
 import numpy as np
 import torch
 
 from src.data.normalizer import MinMaxNormalizer
 from src.data.pusht_dataset import ObsMode
-from src.env.visual_ood import OODMode, apply_visual_ood
+from src.env.visual_ood import OODMode, apply_visual_ood, sample_cutout_box
 
 
 class ActionPolicy(Protocol):
-    """闭环评测器依赖的最小策略协议（BC / Diffusion / Flow Matching 统一遵守）。"""
+    """闭环评测器依赖的最小策略协议。"""
 
     def predict_action(
         self,
         obs_dict: Dict[str, torch.Tensor],
         num_inference_steps: Optional[int] = None,
     ) -> torch.Tensor:
-        """返回归一化空间动作块，形状 [B, T_p, action_dim]。"""
         ...
 
 
 @dataclass
 class EpisodeResult:
-    """单局闭环评测结果。"""
+    """单局闭环评测完整结果（支持逐局 JSON 落盘与配对检验）。"""
 
     seed: int
     success: bool
@@ -55,7 +53,22 @@ class EpisodeResult:
     steps: int
     num_replan: int
     mean_infer_ms: float
+    p95_infer_ms: float = 0.0
+    mean_replan_jump_px: float = 0.0
     frames: List[np.ndarray] = field(default_factory=list, repr=False)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "seed": self.seed,
+            "success": self.success,
+            "max_reward": self.max_reward,
+            "max_coverage": self.max_coverage,
+            "steps": self.steps,
+            "num_replan": self.num_replan,
+            "mean_infer_ms": self.mean_infer_ms,
+            "p95_infer_ms": self.p95_infer_ms,
+            "mean_replan_jump_px": self.mean_replan_jump_px,
+        }
 
 
 def make_pusht_env(obs_mode: ObsMode = "state", max_steps: int = 300) -> gym.Env:
@@ -75,7 +88,7 @@ def save_rollout_gif(
     fps: int = 15,
     resize_to: int | None = 256,
 ) -> Path:
-    """将单局仿真帧列表导出为轻量化 GIF（便于 README 与实验报告展示）。"""
+    """将单局仿真帧列表导出为轻量化 GIF。"""
     if not frames:
         raise ValueError("frames 为空，无法保存 GIF（请在 rollout 时传 record_video=True）。")
 
@@ -96,7 +109,7 @@ def save_rollout_gif(
 
 
 class PushTEvaluator:
-    """PushT 闭环评测器：统一支持 state/image 双模式、视觉 OOD 扰动与 GIF 录制。"""
+    """PushT 闭环评测器：统一支持 state/image 双模式、视觉 OOD 扰动与按局配对种子。"""
 
     def __init__(
         self,
@@ -108,6 +121,7 @@ class PushTEvaluator:
         device: str | torch.device = "cpu",
         ood_mode: OODMode = "none",
         ood_severity: float = 1.0,
+        seed_policy_per_episode: bool = True,
     ) -> None:
         self.normalizers = normalizers
         self.obs_mode = obs_mode
@@ -117,36 +131,39 @@ class PushTEvaluator:
         self.device = torch.device(device)
         self.ood_mode = ood_mode
         self.ood_severity = ood_severity
+        self.seed_policy_per_episode = seed_policy_per_episode
 
     def _preprocess_obs(
         self,
         raw_obs: Any,
         ood_rng: np.random.Generator,
+        fixed_box: Optional[Tuple[int, int, int]] = None,
     ) -> Dict[str, np.ndarray]:
-        """将单帧环境原始观测转为与训练集完全一致的格式（若开启 OOD 则注入图像扰动）。"""
         if self.obs_mode == "state":
-            state = np.asarray(raw_obs, dtype=np.float32)  # [5]
+            state = np.asarray(raw_obs, dtype=np.float32)
             return {"obs": self.normalizers["obs"].normalize(state)}
 
-        # image 模式：pixels [96, 96, 3] uint8 -> [3, 96, 96] float32 [0, 1]
         img_hwc = raw_obs["pixels"]
         img_chw = np.transpose(img_hwc, (2, 0, 1)).astype(np.float32) / 255.0
         if self.ood_mode != "none":
             img_chw = apply_visual_ood(
-                img_chw, mode=self.ood_mode, severity=self.ood_severity, rng=ood_rng
+                img_chw,
+                mode=self.ood_mode,
+                severity=self.ood_severity,
+                rng=ood_rng,
+                fixed_box=fixed_box,
             )
 
-        agent_pos = np.asarray(raw_obs["agent_pos"], dtype=np.float32)  # [2]
+        agent_pos = np.asarray(raw_obs["agent_pos"], dtype=np.float32)
         pos_norm = self.normalizers["agent_pos"].normalize(agent_pos)
         return {"image": img_chw, "agent_pos": pos_norm}
 
     def _build_obs_batch(self, obs_queue: Deque[Dict[str, np.ndarray]]) -> Dict[str, torch.Tensor]:
-        """将长度为 T_o 的观测队列拼成带 batch 维的张量字典 [1, T_o, ...]。"""
         keys = obs_queue[0].keys()
         batch: Dict[str, torch.Tensor] = {}
         for k in keys:
-            stacked = np.stack([step_obs[k] for step_obs in obs_queue], axis=0)  # [T_o, ...]
-            batch[k] = torch.from_numpy(stacked).unsqueeze(0).to(self.device)    # [1, T_o, ...]
+            stacked = np.stack([step_obs[k] for step_obs in obs_queue], axis=0)
+            batch[k] = torch.from_numpy(stacked).unsqueeze(0).to(self.device)
         return batch
 
     def _sync_device(self) -> None:
@@ -164,23 +181,22 @@ class PushTEvaluator:
         record_video: bool = False,
         record_ood_view: bool = False,
     ) -> EpisodeResult:
-        """在指定种子上跑完一整局 PushT 闭环交互。
+        """在指定种子上跑完一整局 PushT 闭环交互。"""
+        if self.seed_policy_per_episode:
+            torch.manual_seed(seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed)
 
-        Args:
-            policy: 实现 predict_action 的策略模型。
-            seed: 环境随机种子（同时用于初始化本局的视觉 OOD 随机流，确保公平对比）。
-            num_inference_steps: 可选，传给 Diffusion/Flow Matching 控制 NFE 步数。
-            record_video: 是否录制每帧画面用于导出 GIF。
-            record_ood_view: image + OOD 模式下为 True 时录制模型实际看到的扰动后 96x96 画面。
-        """
         env = make_pusht_env(obs_mode=self.obs_mode, max_steps=self.max_steps)
         ood_rng = np.random.default_rng(seed + 1000003)
+        fixed_box: Optional[Tuple[int, int, int]] = None
+        if self.ood_mode == "cutout_fixed":
+            fixed_box = sample_cutout_box(96, 96, self.ood_severity, ood_rng)
 
         try:
             raw_obs, info = env.reset(seed=seed)
-            first_obs = self._preprocess_obs(raw_obs, ood_rng)
+            first_obs = self._preprocess_obs(raw_obs, ood_rng, fixed_box=fixed_box)
 
-            # 1) 观测历史队列 Head Padding：开局用第 0 帧填满长度 T_o
             obs_queue: Deque[Dict[str, np.ndarray]] = deque(
                 [first_obs] * self.obs_horizon, maxlen=self.obs_horizon
             )
@@ -194,12 +210,12 @@ class PushTEvaluator:
             is_success = bool(info.get("is_success", False))
             step_count = 0
             infer_times_ms: List[float] = []
+            replan_jumps_px: List[float] = []
+            prev_first_action: Optional[np.ndarray] = None
 
-            # 2) Receding Horizon 闭环主循环
             while step_count < self.max_steps:
                 obs_batch = self._build_obs_batch(obs_queue)
 
-                # 精确计时：策略规划未来 T_p 步动作块
                 self._sync_device()
                 t0 = time.perf_counter()
                 pred_norm = policy.predict_action(
@@ -208,12 +224,15 @@ class PushTEvaluator:
                 self._sync_device()
                 infer_times_ms.append((time.perf_counter() - t0) * 1000.0)
 
-                # 归一化空间 [-1, 1] 截断后反归一化回物理桌面坐标 [0, 512]
                 pred_norm_clamped = torch.clamp(pred_norm[0], -1.0, 1.0).cpu().numpy()
                 pred_actions = self.normalizers["action"].unnormalize(pred_norm_clamped)
                 pred_actions = np.clip(pred_actions, 0.0, 512.0).astype(np.float32)
 
-                # 仅执行动作块的前 T_a（action_horizon）步，随即用新观测重新规划
+                # 记录相邻两次重规划的首步动作跳变距离（用于 T_a=1 抖动机理定量诊断）
+                if prev_first_action is not None:
+                    replan_jumps_px.append(float(np.linalg.norm(pred_actions[0] - prev_first_action)))
+                prev_first_action = pred_actions[0].copy()
+
                 exec_steps = min(self.action_horizon, len(pred_actions), self.max_steps - step_count)
                 done = False
                 for i in range(exec_steps):
@@ -225,7 +244,7 @@ class PushTEvaluator:
                     if info.get("is_success", False) or terminated:
                         is_success = True
 
-                    proc_obs = self._preprocess_obs(raw_obs, ood_rng)
+                    proc_obs = self._preprocess_obs(raw_obs, ood_rng, fixed_box=fixed_box)
                     obs_queue.append(proc_obs)
                     if record_video:
                         frames.append(self._grab_frame(env, proc_obs, record_ood_view))
@@ -245,6 +264,8 @@ class PushTEvaluator:
                 steps=step_count,
                 num_replan=len(infer_times_ms),
                 mean_infer_ms=float(np.mean(infer_times_ms)) if infer_times_ms else 0.0,
+                p95_infer_ms=float(np.percentile(infer_times_ms, 95)) if infer_times_ms else 0.0,
+                mean_replan_jump_px=float(np.mean(replan_jumps_px)) if replan_jumps_px else 0.0,
                 frames=frames,
             )
         finally:
@@ -257,7 +278,6 @@ class PushTEvaluator:
         record_ood_view: bool,
     ) -> np.ndarray:
         if record_ood_view and "image" in proc_obs:
-            # CHW float32 [0, 1] -> HWC uint8 [0, 255]
             return np.clip(np.transpose(proc_obs["image"], (1, 2, 0)) * 255.0, 0, 255).astype(
                 np.uint8
             )
@@ -287,13 +307,22 @@ class PushTEvaluator:
             results.append(res)
 
         mean_infer_ms = float(np.mean([r.mean_infer_ms for r in results]))
+        p95_infer_ms = float(np.mean([r.p95_infer_ms for r in results]))
+        throughput_hz = 1000.0 / mean_infer_ms if mean_infer_ms > 0 else 0.0
+        fail_near_miss = sum(1 for r in results if (not r.success) and (0.90 <= r.max_coverage < 0.95))
+
         return {
             "num_episodes": len(results),
+            "num_success": int(sum(1 for r in results if r.success)),
             "success_rate": float(np.mean([r.success for r in results])),
             "mean_max_reward": float(np.mean([r.max_reward for r in results])),
             "mean_max_coverage": float(np.mean([r.max_coverage for r in results])),
             "mean_steps": float(np.mean([r.steps for r in results])),
             "mean_infer_ms": mean_infer_ms,
-            "control_hz": 1000.0 / mean_infer_ms if mean_infer_ms > 0 else 0.0,
+            "p95_infer_ms": p95_infer_ms,
+            "infer_throughput_hz": throughput_hz,
+            "control_hz": throughput_hz,  # 兼容旧字段名
+            "mean_replan_jump_px": float(np.mean([r.mean_replan_jump_px for r in results])),
+            "fail_cov_090_095_count": int(fail_near_miss),
             "episodes": results,
         }

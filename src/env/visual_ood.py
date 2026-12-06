@@ -1,12 +1,20 @@
 """PushT 视觉 OOD（Out-of-Distribution）扰动模块。
 
-仅在闭环评测阶段、图像送入策略前注入可控视觉退化，不影响底层物理仿真，
-用于核心实验 3：公平比较 BC / Diffusion / Flow Matching 在视觉偏移下的鲁棒性。
+仅在闭环评测阶段、图像送入策略前注入可控视觉退化，不影响底层物理仿真。
+支持模式：
+  - "none": 原图不变
+  - "brightness": 全局亮度线性缩放（severity=1.0 时系数 0.65）
+  - "color_jitter": RGB 通道增益偏移与轻微随机色偏
+  - "gaussian_noise": 加性高斯噪声（sigma = 0.06 * severity）
+  - "cutout": 每帧在中心工作区随机位置叠加黑色矩形遮挡块
+  - "cutout_fixed": 每局固定同一位置的黑色矩形遮挡块（模拟固定镜头污渍）
+  - "cutout_corner": 固定放在图像左上角远离 T 块的黑色方块（对照检验遮挡位置效应）
+  - "combined": brightness + gaussian_noise + cutout 组合扰动
 """
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, Optional, Tuple
 
 import numpy as np
 
@@ -16,8 +24,23 @@ OODMode = Literal[
     "color_jitter",
     "gaussian_noise",
     "cutout",
+    "cutout_fixed",
+    "cutout_corner",
     "combined",
 ]
+
+
+def sample_cutout_box(
+    height: int,
+    width: int,
+    severity: float,
+    rng: np.random.Generator,
+) -> Tuple[int, int, int]:
+    """在中心工作区内采样一个黑色遮挡块 (y0, x0, box_size)。"""
+    box_size = int(np.clip(round(20 * severity), 8, min(height, width) // 2))
+    y0 = int(rng.integers(height // 6, max(height // 6 + 1, height - height // 6 - box_size)))
+    x0 = int(rng.integers(width // 6, max(width // 6 + 1, width - width // 6 - box_size)))
+    return y0, x0, box_size
 
 
 def apply_visual_ood(
@@ -25,24 +48,9 @@ def apply_visual_ood(
     mode: OODMode = "none",
     severity: float = 1.0,
     rng: np.random.Generator | None = None,
+    fixed_box: Optional[Tuple[int, int, int]] = None,
 ) -> np.ndarray:
-    """对单帧 [3, H, W] float32（值域 [0, 1]）图像注入指定类型的视觉 OOD 扰动。
-
-    Args:
-        img_chw: 干净输入图像，形状 [3, H, W]，float32，范围 [0, 1]。
-        mode: 扰动类型：
-            - "none": 原图不变
-            - "brightness": 光照变暗/对比度偏移（模拟环境照明变化）
-            - "color_jitter": RGB 通道增益与色偏（模拟相机白平衡/颜色漂移）
-            - "gaussian_noise": 传感器加性高斯噪声（sigma = 0.06 * severity）
-            - "cutout": 随机黑色矩形遮挡块（模拟镜头污渍/机械臂遮挡）
-            - "combined": 光照 + 噪声 + 遮挡的组合极端 OOD
-        severity: 扰动强度倍率，默认 1.0（轻度 0.5 / 标准 1.0 / 重度 1.5）。
-        rng: 可选随机数生成器，用于保证不同策略在相同种子下看到完全一致的扰动。
-
-    Returns:
-        扰动后的图像，形状 [3, H, W]，float32，严格裁剪到 [0, 1]。
-    """
+    """对单帧 [3, H, W] float32（值域 [0, 1]）图像注入指定类型的视觉 OOD 扰动。"""
     if mode == "none":
         return img_chw.copy()
 
@@ -53,12 +61,10 @@ def apply_visual_ood(
     _, h, w = out.shape
 
     if mode == "brightness":
-        # 将整体画面压暗并略微拉低对比度，severity=1.0 时亮度缩放约 0.65
         factor = max(0.25, 1.0 - 0.35 * severity)
         out = out * factor
 
     elif mode == "color_jitter":
-        # 固定偏暖/偏冷通道缩放 + 轻微随机抖动，改变视觉色彩分布
         base_gains = np.array([1.0 + 0.20 * severity, 1.0 - 0.15 * severity, 1.0 - 0.25 * severity])
         jitter = rng.uniform(-0.08 * severity, 0.08 * severity, size=(3,))
         gains = np.clip(base_gains + jitter, 0.3, 1.6).astype(np.float32)[:, None, None]
@@ -70,11 +76,17 @@ def apply_visual_ood(
         out = out + noise
 
     elif mode == "cutout":
-        # 在图像中央常见工作区内随机放置一个黑色遮挡方块
-        box_size = int(np.clip(round(20 * severity), 8, min(h, w) // 2))
-        y0 = int(rng.integers(h // 6, max(h // 6 + 1, h - h // 6 - box_size)))
-        x0 = int(rng.integers(w // 6, max(w // 6 + 1, w - w // 6 - box_size)))
+        y0, x0, box_size = sample_cutout_box(h, w, severity, rng)
         out[:, y0 : y0 + box_size, x0 : x0 + box_size] = 0.0
+
+    elif mode == "cutout_fixed":
+        y0, x0, box_size = fixed_box if fixed_box is not None else sample_cutout_box(h, w, severity, rng)
+        out[:, y0 : y0 + box_size, x0 : x0 + box_size] = 0.0
+
+    elif mode == "cutout_corner":
+        # 固定放在左上角远离中心 T 块工作区的位置（对照检验遮挡位置敏感性）
+        box_size = int(np.clip(round(20 * severity), 8, min(h, w) // 2))
+        out[:, 2 : 2 + box_size, 2 : 2 + box_size] = 0.0
 
     elif mode == "combined":
         out = apply_visual_ood(out, mode="brightness", severity=0.7 * severity, rng=rng)

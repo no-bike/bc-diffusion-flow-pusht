@@ -127,3 +127,40 @@ def test_dataset_image_mode_shapes_and_range():
 
     assert sample["agent_pos"].shape == (2, 2)
     assert sample["action"].shape == (4, 2)
+
+
+def test_split_episode_indices_disjoint_and_reproducible():
+    """验证 train/val 轨迹划分严格互斥、全覆盖且同种子可复现。"""
+    from src.data import split_episode_indices
+
+    tr1, va1 = split_episode_indices(206, val_episodes=20, seed=42)
+    tr2, va2 = split_episode_indices(206, val_episodes=20, seed=42)
+    assert tr1 == tr2 and va1 == va2
+    assert len(va1) == 20 and len(tr1) == 186
+    assert set(tr1).isdisjoint(set(va1))
+    assert set(tr1) | set(va1) == set(range(206))
+
+
+def test_dataset_return_next_obs_causal_alignment_and_drop_last_frame():
+    """10 号审查第 2.4 节必检单测：验证 return_next_obs 严格返回真实 s_{t+1} 且丢弃末帧。"""
+    # 构造确定性物理轨迹：s_{t+1} = s_t + a_t（动作 a_t 驱动 s_t -> s_{t+1}）
+    ep_len = 6
+    actions = np.array([[1, 2], [3, -1], [0, 5], [-2, 1], [4, 0], [99, 99]], dtype=np.float32)
+    states = np.zeros((ep_len, 5), dtype=np.float32)
+    for t in range(ep_len - 1):
+        states[t + 1, :2] = states[t, :2] + actions[t]
+        states[t + 1, 2:] = t + 1
+
+    raw = {"state": states, "action": actions, "episode_ends": np.array([ep_len], dtype=np.int64)}
+    ds = PushTDataset(raw, obs_horizon=2, pred_horizon=4, obs_mode="state", return_next_obs=True)
+
+    # 丢弃每条轨迹最后 1 帧（t=5 无真实 s_6），样本数必须为 ep_len - 1 = 5
+    assert len(ds) == ep_len - 1
+
+    for idx in range(len(ds)):
+        s = ds[idx]
+        obs_t = ds.normalizers["obs"].unnormalize(s["obs"][-1]).numpy()
+        next_obs_t = ds.normalizers["obs"].unnormalize(s["next_obs"][0]).numpy()
+        act_t = ds.normalizers["action"].unnormalize(s["action"][0]).numpy()
+        # 严格因果检验：s_{t+1}[:2] == s_t[:2] + a_t
+        assert np.allclose(next_obs_t[:2], obs_t[:2] + act_t, atol=1e-4)
