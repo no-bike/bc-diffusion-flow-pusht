@@ -1,0 +1,38 @@
+{
+  "ckpt": "/content/drive/MyDrive/pusht_bench_outputs/review_v2/flow_image_bn/best.pt",
+  "feat_hw": 3,
+  "first_layer_brightness_065_rel_l2_diff": 1.6908254623413086,
+  "keypoint_shift_px_96x96": {
+    "brightness": {
+      "max_px": 132.42172241210938,
+      "mean_px": 37.8645133972168,
+      "median_px": 36.57817459106445,
+      "p90_px": 67.13741302490234
+    },
+    "color_jitter": {
+      "max_px": 116.6763916015625,
+      "mean_px": 28.470203399658203,
+      "median_px": 25.357158660888672,
+      "p90_px": 54.1345329284668
+    },
+    "cutout": {
+      "max_px": 126.85283660888672,
+      "mean_px": 32.16650390625,
+      "median_px": 30.087562561035156,
+      "p90_px": 59.96025466918945
+    },
+    "cutout_corner": {
+      "max_px": 134.78602600097656,
+      "mean_px": 32.47134017944336,
+      "median_px": 28.951812744140625,
+      "p90_px": 63.57499313354492
+    },
+    "gaussian_noise": {
+      "max_px": 57.16770935058594,
+      "mean_px": 9.145891189575195,
+      "median_px": 7.23857307434082,
+      "p90_px": 19.367252349853516
+    }
+  },
+  "use_bn": true
+}

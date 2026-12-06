@@ -1,4 +1,4 @@
-"""生成 docs/figures/fig0_visual_ood_gallery.png（6 种视觉 OOD 扰动样例图）的可复现脚本。
+"""生成 docs/figures/fig0_visual_ood_gallery.png（Clean + 5 类视觉 OOD 扰动共 6 组样例图）的可复现脚本。
 
 用法：
     python scripts/generate_ood_gallery.py --out docs/figures/fig0_visual_ood_gallery.png

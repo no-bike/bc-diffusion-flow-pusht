@@ -1,0 +1,272 @@
+{
+  "torch_version": "2.14.1+cu130",
+  "gym_pusht_version": "0.1.8",
+  "checkpoints": [
+    {
+      "path": "/content/drive/MyDrive/pusht_bench_outputs/bc_image/best.pt",
+      "step": 20000,
+      "policy_type": "bc",
+      "obs_mode": "image",
+      "use_world_model": false,
+      "wm_alignment": "legacy_or_unset",
+      "use_bn": false,
+      "high_res_feat": false,
+      "val_episodes": 0,
+      "metrics": {
+        "step": 20000,
+        "success_rate": 0.25,
+        "mean_max_reward": 0.6229366776329515,
+        "mean_max_coverage": 0.5943419254119698,
+        "mean_infer_ms": 11.618597187939162,
+        "elapsed_sec": 1270.758352637
+      }
+    },
+    {
+      "path": "/content/drive/MyDrive/pusht_bench_outputs/bc_image/last.pt",
+      "step": 25000,
+      "policy_type": "bc",
+      "obs_mode": "image",
+      "use_world_model": false,
+      "wm_alignment": "legacy_or_unset",
+      "use_bn": false,
+      "high_res_feat": false,
+      "val_episodes": 0,
+      "metrics": {
+        "step": 25000,
+        "success_rate": 0.15,
+        "mean_max_reward": 0.5820361498308063,
+        "mean_max_coverage": 0.5536140276726342,
+        "mean_infer_ms": 11.675128609919458,
+        "elapsed_sec": 1586.45155195
+      }
+    },
+    {
+      "path": "/content/drive/MyDrive/pusht_bench_outputs/bc_state/best.pt",
+      "step": 5000,
+      "policy_type": "bc",
+      "obs_mode": "state",
+      "use_world_model": false,
+      "wm_alignment": "legacy_or_unset",
+      "use_bn": false,
+      "high_res_feat": false,
+      "val_episodes": 0,
+      "metrics": {
+        "step": 5000,
+        "success_rate": 0.8,
+        "mean_max_reward": 0.9909192209968725,
+        "mean_max_coverage": 0.9510929402249776,
+        "mean_infer_ms": 7.908372422784842,
+        "elapsed_sec": 254.41781415999998
+      }
+    },
+    {
+      "path": "/content/drive/MyDrive/pusht_bench_outputs/bc_state/last.pt",
+      "step": 20000,
+      "policy_type": "bc",
+      "obs_mode": "state",
+      "use_world_model": false,
+      "wm_alignment": "legacy_or_unset",
+      "use_bn": false,
+      "high_res_feat": false,
+      "val_episodes": 0,
+      "metrics": {
+        "step": 20000,
+        "success_rate": 0.3,
+        "mean_max_reward": 0.9043208088778428,
+        "mean_max_coverage": 0.8613383906843529,
+        "mean_infer_ms": 7.553601829858712,
+        "elapsed_sec": 1020.5125621470002
+      }
+    },
+    {
+      "path": "/content/drive/MyDrive/pusht_bench_outputs/diffusion_image/best.pt",
+      "step": 15000,
+      "policy_type": "diffusion",
+      "obs_mode": "image",
+      "use_world_model": false,
+      "wm_alignment": "legacy_or_unset",
+      "use_bn": false,
+      "high_res_feat": false,
+      "val_episodes": 0,
+      "metrics": {
+        "step": 15000,
+        "success_rate": 0.2,
+        "mean_max_reward": 0.7904104639173265,
+        "mean_max_coverage": 0.7527182921605247,
+        "mean_infer_ms": 79.61527387953683,
+        "elapsed_sec": 1097.9760307730012
+      }
+    },
+    {
+      "path": "/content/drive/MyDrive/pusht_bench_outputs/diffusion_image/last.pt",
+      "step": 25000,
+      "policy_type": "diffusion",
+      "obs_mode": "image",
+      "use_world_model": false,
+      "wm_alignment": "legacy_or_unset",
+      "use_bn": false,
+      "high_res_feat": false,
+      "val_episodes": 0,
+      "metrics": {
+        "step": 25000,
+        "success_rate": 0.2,
+        "mean_max_reward": 0.7767773553786018,
+        "mean_max_coverage": 0.7406158886774763,
+        "mean_infer_ms": 79.62350507814412,
+        "elapsed_sec": 1810.13398848
+      }
+    },
+    {
+      "path": "/content/drive/MyDrive/pusht_bench_outputs/diffusion_state/best.pt",
+      "step": 15000,
+      "policy_type": "diffusion",
+      "obs_mode": "state",
+      "use_world_model": false,
+      "wm_alignment": "legacy_or_unset",
+      "use_bn": false,
+      "high_res_feat": false,
+      "val_episodes": 0,
+      "metrics": {
+        "step": 15000,
+        "success_rate": 0.75,
+        "mean_max_reward": 0.994260004848754,
+        "mean_max_coverage": 0.9497328000496503,
+        "mean_infer_ms": 76.96291044491434,
+        "elapsed_sec": 895.5456841500002
+      }
+    },
+    {
+      "path": "/content/drive/MyDrive/pusht_bench_outputs/diffusion_state/last.pt",
+      "step": 20000,
+      "policy_type": "diffusion",
+      "obs_mode": "state",
+      "use_world_model": false,
+      "wm_alignment": "legacy_or_unset",
+      "use_bn": false,
+      "high_res_feat": false,
+      "val_episodes": 0,
+      "metrics": {
+        "step": 20000,
+        "success_rate": 0.65,
+        "mean_max_reward": 0.9441687007594869,
+        "mean_max_coverage": 0.9031729445755824,
+        "mean_infer_ms": 76.12599199159848,
+        "elapsed_sec": 1191.8860429910003
+      }
+    },
+    {
+      "path": "/content/drive/MyDrive/pusht_bench_outputs/flow_image/best.pt",
+      "step": 15000,
+      "policy_type": "flow",
+      "obs_mode": "image",
+      "use_world_model": false,
+      "wm_alignment": "legacy_or_unset",
+      "use_bn": false,
+      "high_res_feat": false,
+      "val_episodes": 0,
+      "metrics": {
+        "step": 15000,
+        "success_rate": 0.3,
+        "mean_max_reward": 0.7443250140566091,
+        "mean_max_coverage": 0.7104150511802668,
+        "mean_infer_ms": 78.90139418091789,
+        "elapsed_sec": 1110.9128709430006
+      }
+    },
+    {
+      "path": "/content/drive/MyDrive/pusht_bench_outputs/flow_image/last.pt",
+      "step": 25000,
+      "policy_type": "flow",
+      "obs_mode": "image",
+      "use_world_model": false,
+      "wm_alignment": "legacy_or_unset",
+      "use_bn": false,
+      "high_res_feat": false,
+      "val_episodes": 0,
+      "metrics": {
+        "step": 25000,
+        "success_rate": 0.15,
+        "mean_max_reward": 0.6181966755800378,
+        "mean_max_coverage": 0.5883423282699377,
+        "mean_infer_ms": 78.40522297877708,
+        "elapsed_sec": 1840.0372887680005
+      }
+    },
+    {
+      "path": "/content/drive/MyDrive/pusht_bench_outputs/flow_image_wm/best.pt",
+      "step": 20000,
+      "policy_type": "flow",
+      "obs_mode": "image",
+      "use_world_model": true,
+      "wm_alignment": "legacy_or_unset",
+      "use_bn": false,
+      "high_res_feat": false,
+      "val_episodes": 0,
+      "metrics": {
+        "step": 20000,
+        "success_rate": 0.35,
+        "mean_max_reward": 0.6437334841073392,
+        "mean_max_coverage": 0.6145224890373621,
+        "mean_infer_ms": 77.4114649275556,
+        "elapsed_sec": 1531.1664510449991
+      }
+    },
+    {
+      "path": "/content/drive/MyDrive/pusht_bench_outputs/flow_image_wm/last.pt",
+      "step": 25000,
+      "policy_type": "flow",
+      "obs_mode": "image",
+      "use_world_model": true,
+      "wm_alignment": "legacy_or_unset",
+      "use_bn": false,
+      "high_res_feat": false,
+      "val_episodes": 0,
+      "metrics": {
+        "step": 25000,
+        "success_rate": 0.2,
+        "mean_max_reward": 0.6325013291080706,
+        "mean_max_coverage": 0.602966244546701,
+        "mean_infer_ms": 77.50424234841162,
+        "elapsed_sec": 1912.7954384370023
+      }
+    },
+    {
+      "path": "/content/drive/MyDrive/pusht_bench_outputs/flow_state/best.pt",
+      "step": 10000,
+      "policy_type": "flow",
+      "obs_mode": "state",
+      "use_world_model": false,
+      "wm_alignment": "legacy_or_unset",
+      "use_bn": false,
+      "high_res_feat": false,
+      "val_episodes": 0,
+      "metrics": {
+        "step": 10000,
+        "success_rate": 0.7,
+        "mean_max_reward": 0.9955358021809462,
+        "mean_max_coverage": 0.9542414792277117,
+        "mean_infer_ms": 70.33762106757202,
+        "elapsed_sec": 566.3203091270002
+      }
+    },
+    {
+      "path": "/content/drive/MyDrive/pusht_bench_outputs/flow_state/last.pt",
+      "step": 20000,
+      "policy_type": "flow",
+      "obs_mode": "state",
+      "use_world_model": false,
+      "wm_alignment": "legacy_or_unset",
+      "use_bn": false,
+      "high_res_feat": false,
+      "val_episodes": 0,
+      "metrics": {
+        "step": 20000,
+        "success_rate": 0.55,
+        "mean_max_reward": 0.965269976068584,
+        "mean_max_coverage": 0.9208686386563297,
+        "mean_infer_ms": 71.23408439557822,
+        "elapsed_sec": 1146.3300504590002
+      }
+    }
+  ]
+}
