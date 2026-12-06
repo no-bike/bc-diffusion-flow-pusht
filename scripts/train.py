@@ -162,7 +162,14 @@ def main() -> None:
         torch.set_float32_matmul_precision("high")
 
     use_amp = bool(args.amp and device.type == "cuda")
-    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+    # 关键修复：PyTorch 2.x 的 is_bf16_supported() 默认含软件模拟，会在 T4 (sm_75) 返回 True 导致暴慢 30 倍！
+    # 仅在 Ampere 及以上架构 (sm_80+, 如 L4/A100) 才启用硬件原生 BF16，T4 走硬件 FP16 + GradScaler。
+    has_native_bf16 = (
+        use_amp
+        and torch.cuda.get_device_capability(device)[0] >= 8
+        and torch.cuda.is_bf16_supported(including_emulation=False)
+    )
+    amp_dtype = torch.bfloat16 if has_native_bf16 else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
 
     run_name = f"{args.policy}_{args.obs_mode}" + ("_wm" if args.use_world_model else "")
